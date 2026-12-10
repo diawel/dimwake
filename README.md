@@ -1,6 +1,7 @@
 # Dimwake
 
-蓋を閉じたMacBookを起こしたままにして、画面だけを消すメニューバーアプリ。
+MacBookのスリープを無効にして、ロックのタイミングを遅らせるメニューバーアプリ。
+蓋を閉じている間は画面を消して起こしたままにし、蓋を開けたときにロックする。
 
 AIエージェントに長い作業を任せたまま蓋を閉じ、その様子を[Sill](https://github.com/Saffsanity/sill)でiPhoneやiPadから見て操作するために作った。
 
@@ -22,9 +23,8 @@ Dimwakeはこのコマンドを土台に、蓋を閉じたら画面を消し、�
 
 `caffeinate`のようにアサーションでスリープを止める方法では、電源と外部モニターがないと蓋を閉じた時点でスリープする。
 
-逆に、蓋を閉じたときにロックするアプリ（Dimwakeの元になった[Moonveil](https://github.com/kosei28/moonveil)など）とは、Sillを一緒に使えない。
+蓋を閉じたときにロックするアプリ（Dimwakeの元になった[Moonveil](https://github.com/kosei28/moonveil)など）とは、Sillを一緒に使えない。
 蓋を閉じたままロックされたMacは、Sillに画面が映らず、解除もできないからだ。
-そのためDimwakeは、ロックを蓋を開けたときまで遅らせている。
 
 ## 注意
 
@@ -40,7 +40,6 @@ make install
 
 macOS 13以降。
 初回はsudoersルール（`/etc/sudoers.d/dimwake`）のために管理者パスワードを、CapsLockのためにアクセシビリティ権限を求められる。
-Moonveilとは同時に使わない（どちらも`disablesleep`と蓋を扱う）。
 
 アンインストールは`make uninstall`。
 アプリを終了してスリープ禁止を戻し、sudoersルール、アクセシビリティ権限、設定を消す。
