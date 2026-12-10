@@ -86,9 +86,9 @@ final class Lid {
             let causesSleep = UInt(bitPattern: arg) & 2 != 0
             Unmanaged<Lid>.fromOpaque(refcon).takeUnretainedValue().lidChanged(causesSleep: causesSleep)
         }, Unmanaged.passUnretained(self).toOpaque(), &notification)
-        CGDisplayRegisterReconfigurationCallback({ _, flags, refcon in
+        CGDisplayRegisterReconfigurationCallback({ id, flags, refcon in
             guard !flags.contains(.beginConfigurationFlag), let refcon else { return }
-            Unmanaged<Lid>.fromOpaque(refcon).takeUnretainedValue().displaysChanged()
+            Unmanaged<Lid>.fromOpaque(refcon).takeUnretainedValue().displaysChanged(added: flags.contains(.addFlag) ? id : nil)
         }, Unmanaged.passUnretained(self).toOpaque())
     }
 
@@ -116,19 +116,39 @@ final class Lid {
         }
     }
 
-    private func displaysChanged() {
-        let builtin = Brightness.builtin != nil
-        log.notice("displays builtin=\(builtin) causesSleep=\(rootDomainBool("AppleClamshellCausesSleep")) engaged=\(self.engaged)")
-        if restorePending && builtin {
+    private func displaysChanged(added: CGDirectDisplayID?) {
+        if restorePending && Brightness.builtin != nil {
             log.notice("builtin back: restoring brightness")
             restorePending = false
             Brightness.set(savedBrightness)
         }
-        // モニターをつないだときに蓋の通知が遅れることがあるので、ここでもカーネルの判断を見る
-        if engaged && !rootDomainBool("AppleClamshellCausesSleep") {
-            log.notice("external monitor while engaged")
-            disengage()
+        // 閉じたままモニターを挿し直しても、カーネルの判断は開けるまで変わらない（実測）ので、画面が増えたことで見る。
+        // Sill の仮想ディスプレイや、モニターを抜いたときに macOS が置く仮の画面は増えても無視する。
+        if engaged, let added {
+            let physical = Self.isPhysicalExternal(added)
+            log.notice("display added id=\(added) vendor=\(CGDisplayVendorNumber(added), format: .hex) physical=\(physical)")
+            if physical { disengage() }
         }
+    }
+
+    // 物理的な外部モニター＝外部のフレームバッファ（IOMobileFramebufferShim）に、同じメーカー番号の画面がつながっている。
+    // ponytail: Apple Silicon のみ。Intel Mac では常に false になり、閉じたままの挿し直しではロックしない。
+    private static func isPhysicalExternal(_ id: CGDirectDisplayID) -> Bool {
+        guard CGDisplayIsBuiltin(id) == 0 else { return false }
+        let vendor = Int(CGDisplayVendorNumber(id))
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebufferShim"), &iter) == KERN_SUCCESS else { return false }
+        defer { IOObjectRelease(iter) }
+        while case let fb = IOIteratorNext(iter), fb != 0 {
+            defer { IOObjectRelease(fb) }
+            let prop = { (key: String) in IORegistryEntryCreateCFProperty(fb, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() }
+            guard prop("external") as? Bool == true,
+                  let attrs = prop("DisplayAttributes") as? [String: Any],
+                  let product = attrs["ProductAttributes"] as? [String: Any],
+                  product["LegacyManufacturerID"] as? Int == vendor else { continue }
+            return true
+        }
+        return false
     }
 
     private func engage() {
