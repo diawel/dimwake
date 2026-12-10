@@ -39,8 +39,12 @@ install: app
 	@echo "installed to $(INSTALL_PATH)/$(APP_NAME)"
 
 uninstall:
+	-osascript -e 'quit app "Dimwake"' 2>/dev/null
+	sudo /usr/bin/pmset disablesleep 0
 	rm -rf $(INSTALL_PATH)/$(APP_NAME)
 	sudo rm -f /etc/sudoers.d/dimwake
+	-tccutil reset Accessibility com.dimwake.app
+	-defaults delete com.dimwake.app 2>/dev/null
 	@echo "removed $(INSTALL_PATH)/$(APP_NAME)"
 
 clean:
