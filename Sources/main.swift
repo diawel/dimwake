@@ -61,6 +61,7 @@ final class Awake {
 
 final class Lid {
     private var engaged = false
+    private var litTicks = 0
     private var savedBrightness: Float = 0.5
     private var assertion: IOPMAssertionID = 0
     private var timer: DispatchSourceTimer?
@@ -85,8 +86,11 @@ final class Lid {
 
     private func poll() {
         let closed = rootDomainBool("AppleClamshellState")
-        // ponytail: 外部モニターでクラムシェル運用中でもスリープ禁止なら engage し、外部モニターもスリープしなくなる。困ったら NSScreen で外部の有無を見る。
-        if closed && !engaged && rootDomainBool("SleepDisabled") {
+        // 外部モニターでのクラムシェルなら macOS が内蔵画面を切る。蓋の下で内蔵画面が点いたままのときだけ手を出す。
+        // 内蔵画面が消えるまで少しかかるので、2秒続いたら engage する。
+        let litUnderLid = closed && Brightness.builtin != nil && rootDomainBool("SleepDisabled")
+        litTicks = litUnderLid ? litTicks + 1 : 0
+        if litTicks >= 4 && !engaged {
             engage()
         } else if !closed && engaged {
             disengage()
@@ -145,7 +149,7 @@ enum Brightness {
     private static let getFn = dlsym(handle, "DisplayServicesGetBrightness").map { unsafeBitCast($0, to: Get.self) }
     private static let setFn = dlsym(handle, "DisplayServicesSetBrightness").map { unsafeBitCast($0, to: Set.self) }
 
-    private static var builtin: CGDirectDisplayID? {
+    static var builtin: CGDirectDisplayID? {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var n: UInt32 = 0
         CGGetOnlineDisplayList(16, &ids, &n)
