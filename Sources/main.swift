@@ -3,7 +3,7 @@ import IOKit
 import IOKit.pwr_mgt
 import ServiceManagement
 
-// Vigil は互いを参照しない2つの機能からなる。
+// Dimwake は互いを参照しない2つの機能からなる。
 //   Awake: スリープ禁止（pmset disablesleep）。CapsLock かメニューで切り替える。
 //   Lid:   スリープ禁止中に蓋が閉じたら、内蔵画面を暗くしてロックさせない。開いたらロックしてから明るさを戻す。
 // Lid は Awake の状態を OS（IOPMrootDomain の SleepDisabled）から読むので、どちらも単独で成り立つ。
@@ -32,7 +32,7 @@ private func run(_ path: String, _ args: [String]) -> Bool {
 // MARK: - Awake
 
 final class Awake {
-    private static let sudoersPath = "/etc/sudoers.d/vigil"
+    private static let sudoersPath = "/etc/sudoers.d/dimwake"
     private static let sudoersRule = "%admin ALL=(root) NOPASSWD: /usr/bin/pmset disablesleep 0, /usr/bin/pmset disablesleep 1\n"
 
     var isOn: Bool { rootDomainBool("SleepDisabled") }
@@ -46,7 +46,7 @@ final class Awake {
     }
 
     private func installSudoersRule() -> Bool {
-        let tmp = NSTemporaryDirectory() + "vigil_sudoers"
+        let tmp = NSTemporaryDirectory() + "dimwake_sudoers"
         guard FileManager.default.createFile(atPath: tmp, contents: Self.sudoersRule.data(using: .utf8)) else { return false }
         let cmd = "/usr/sbin/visudo -c -f \(tmp) >/dev/null && " +
             "cp \(tmp) \(Self.sudoersPath) && chown root:wheel \(Self.sudoersPath) && " +
@@ -103,7 +103,7 @@ final class Lid {
         IOPMAssertionCreateWithName(
             kIOPMAssertPreventUserIdleDisplaySleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
-            "Vigil: lid closed, keeping the session unlocked for remote use" as CFString,
+            "Dimwake: lid closed, keeping the session unlocked for remote use" as CFString,
             &assertion
         )
     }
@@ -366,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refresh() {
         let on = awake.isOn
         toggleItem.title = on ? "Disable" : "Enable"
-        let image = NSImage(systemSymbolName: on ? "eye.fill" : "eye", accessibilityDescription: "Vigil")
+        let image = NSImage(systemSymbolName: on ? "eye.fill" : "eye", accessibilityDescription: "Dimwake")
         image?.isTemplate = true
         statusItem.button?.image = image
         capsLock.ledOn = on

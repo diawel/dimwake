@@ -2,9 +2,9 @@
 import PackageDescription
 
 let package = Package(
-    name: "vigil",
+    name: "dimwake",
     platforms: [.macOS(.v13)],
     targets: [
-        .executableTarget(name: "vigil", path: "Sources")
+        .executableTarget(name: "dimwake", path: "Sources")
     ]
 )

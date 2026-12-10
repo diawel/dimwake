@@ -1,4 +1,4 @@
-# vigil
+# dimwake
 
 MacBookのスリープ禁止と、蓋を閉じたときの画面の扱いを受け持つメニューバーアプリ。Moonveilの後継で、Sillのような遠隔操作アプリと共存できる。
 
@@ -20,7 +20,7 @@ MacBookのスリープ禁止と、蓋を閉じたときの画面の扱いを受�
 make install
 ```
 
-Moonveilとは同時に使わない（どちらも`disablesleep`と蓋を扱う）。初回はsudoersルール（`/etc/sudoers.d/vigil`）のために管理者パスワード、CapsLockのためにアクセシビリティ権限を求められる。
+Moonveilとは同時に使わない（どちらも`disablesleep`と蓋を扱う）。初回はsudoersルール（`/etc/sudoers.d/dimwake`）のために管理者パスワード、CapsLockのためにアクセシビリティ権限を求められる。
 
 ## 仕組み
 

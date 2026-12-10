@@ -1,5 +1,5 @@
-BINARY_NAME = vigil
-APP_NAME = Vigil.app
+BINARY_NAME = dimwake
+APP_NAME = Dimwake.app
 APP_DIR = $(APP_NAME)/Contents/MacOS
 INSTALL_PATH = /Applications
 
@@ -19,8 +19,8 @@ app: release
 	mkdir -p $(APP_DIR)
 	cp .build/release/$(BINARY_NAME) $(APP_DIR)/$(BINARY_NAME)
 	/usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string $(BINARY_NAME)" $(APP_NAME)/Contents/Info.plist 2>/dev/null || true
-	/usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.vigil.app" $(APP_NAME)/Contents/Info.plist 2>/dev/null || true
-	/usr/libexec/PlistBuddy -c "Add :CFBundleName string Vigil" $(APP_NAME)/Contents/Info.plist 2>/dev/null || true
+	/usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.dimwake.app" $(APP_NAME)/Contents/Info.plist 2>/dev/null || true
+	/usr/libexec/PlistBuddy -c "Add :CFBundleName string Dimwake" $(APP_NAME)/Contents/Info.plist 2>/dev/null || true
 	/usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" $(APP_NAME)/Contents/Info.plist 2>/dev/null || true
 
 install: app
@@ -32,7 +32,7 @@ install: app
 	fi; \
 	rm -rf $(INSTALL_PATH)/$(APP_NAME); \
 	cp -r $(APP_NAME) $(INSTALL_PATH)/$(APP_NAME); \
-	tccutil reset Accessibility com.vigil.app 2>/dev/null || true; \
+	tccutil reset Accessibility com.dimwake.app 2>/dev/null || true; \
 	if $$was_running; then \
 		open $(INSTALL_PATH)/$(APP_NAME); \
 	fi
@@ -40,7 +40,7 @@ install: app
 
 uninstall:
 	rm -rf $(INSTALL_PATH)/$(APP_NAME)
-	sudo rm -f /etc/sudoers.d/vigil
+	sudo rm -f /etc/sudoers.d/dimwake
 	@echo "removed $(INSTALL_PATH)/$(APP_NAME)"
 
 clean:
