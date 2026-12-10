@@ -14,6 +14,7 @@ AIエージェントに長い作業を任せたまま蓋を閉じ、その様子
 
 電源アダプターも外部モニターもいらない。
 外部モニターをつないだクラムシェルでは何もしない（開けてもロックしない）。
+蓋を閉じたあとで外部モニターをつなぐと、純正でスリープから起こしたときと同じくロック画面が出る。
 
 ## 純正のコマンドとの違い
 
@@ -50,7 +51,7 @@ macOS 13以降。
 | 機能 | 実装 |
 |---|---|
 | スリープ禁止 | `sudo -n pmset disablesleep`（sudoersルールでパスワード不要） |
-| 蓋の検知 | `IOPMrootDomain`の蓋の通知（`kIOPMMessageClamshellStateChange`）。外部モニターでのクラムシェルでは、通知の時点で内蔵画面がもう一覧にない（実測） |
+| 蓋の検知 | `IOPMrootDomain`の蓋の通知（`kIOPMMessageClamshellStateChange`）。引数のbit1（`kClamshellSleepBit`）で、物理的な外部モニターがあるかをカーネルの判断で見る |
 | 内蔵画面を暗く | `DisplayServicesSetBrightness`（private API） |
 | ロックさせない | `kIOPMAssertPreventUserIdleDisplaySleep`のアサーション |
 | ロック | `SACLockScreenImmediate`（private API）。`com.apple.screenIsLocked`を受けてから明るさを戻す |
@@ -58,6 +59,6 @@ macOS 13以降。
 
 アプリが落ちても、次の起動で`disablesleep`は保存した状態に戻る。アサーションはプロセスと一緒に消える。
 
-外部モニターでのクラムシェルでは、macOSが内蔵画面を切るので蓋の機能は何もしない（開けてもロックしない）。暗くしたあとで外部モニターにつないでクラムシェルになったときも、内蔵画面が消えた時点で取りやめる。
+外部モニターがあるかは、画面の一覧（`CGGetOnlineDisplayList`）では判断しない。Sillの仮想ディスプレイがあると蓋を閉じたときに内蔵画面が切られ、クラムシェルでモニターを抜いても蓋を開けるまで一覧に残るから（どちらも実測）。カーネルの判断はSillの仮想ディスプレイを外部モニターに数えない。
 
 蓋とディスプレイのイベントは `log show --last 1h --predicate 'subsystem == "com.dimwake.app"'` で見られる。

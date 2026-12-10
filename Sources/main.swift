@@ -62,7 +62,8 @@ final class Awake {
 
 final class Lid {
     private var engaged = false
-    private var restorePending = false
+    private var dimmed = false          // engage で内蔵画面を暗くした
+    private var restorePending = false  // ロック済み。内蔵画面が戻ったら明るさを戻す
     private let log = Logger(subsystem: "com.dimwake.app", category: "lid")
     private var savedBrightness: Float = 0.5
     private var assertion: IOPMAssertionID = 0
@@ -79,9 +80,11 @@ final class Lid {
         defer { IOObjectRelease(root) }
         notifyPort = port
         CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(port).takeUnretainedValue(), .defaultMode)
-        IOServiceAddInterestNotification(port, root, kIOGeneralInterest, { refcon, _, type, _ in
+        IOServiceAddInterestNotification(port, root, kIOGeneralInterest, { refcon, _, type, arg in
             guard type == Lid.clamshellMessage, let refcon else { return }
-            Unmanaged<Lid>.fromOpaque(refcon).takeUnretainedValue().lidChanged()
+            // 引数の bit1（kClamshellSleepBit）: 今蓋を閉じたら眠る＝カーネルから見て外部モニターがない
+            let causesSleep = UInt(bitPattern: arg) & 2 != 0
+            Unmanaged<Lid>.fromOpaque(refcon).takeUnretainedValue().lidChanged(causesSleep: causesSleep)
         }, Unmanaged.passUnretained(self).toOpaque(), &notification)
         CGDisplayRegisterReconfigurationCallback({ _, flags, refcon in
             guard !flags.contains(.beginConfigurationFlag), let refcon else { return }
@@ -93,48 +96,50 @@ final class Lid {
         if notification != 0 { IOObjectRelease(notification); notification = 0 }
         if let notifyPort { IONotificationPortDestroy(notifyPort) }
         notifyPort = nil
-        if engaged || restorePending {
-            releaseDisplaySleep()
-            Brightness.set(savedBrightness)
-            engaged = false
-            restorePending = false
-        }
+        releaseDisplaySleep()
+        if dimmed || restorePending { Brightness.set(savedBrightness) }
+        engaged = false
     }
 
-    private func lidChanged() {
+    // 判断には「物理的な外部モニターがあるか」をカーネルの判断（蓋の通知の引数）で使う。
+    // 画面の一覧は当てにならない。Sill の仮想ディスプレイでも内蔵画面は消えるし、
+    // クラムシェルでモニターを抜いても蓋を開けるまで一覧に残る（どちらも実測）。
+    private func lidChanged(causesSleep: Bool) {
         let closed = rootDomainBool("AppleClamshellState")
-        log.notice("lid closed=\(closed) builtin=\(Brightness.builtin != nil) sleepDisabled=\(rootDomainBool("SleepDisabled")) engaged=\(self.engaged)")
-        // 外部モニターでのクラムシェルでは、この通知が届く時点で macOS が内蔵画面を切り終えている（実測）。
-        // 蓋の下で内蔵画面が点いたままのときだけ手を出す。
-        // ponytail: 閉じている間に自動調整で明るさが上がっても戻さない。上がるようなら engage 中だけ明るさを監視する。
-        if closed && !engaged && Brightness.builtin != nil && rootDomainBool("SleepDisabled") {
+        log.notice("lid closed=\(closed) causesSleep=\(causesSleep) builtin=\(Brightness.builtin != nil) sleepDisabled=\(rootDomainBool("SleepDisabled")) engaged=\(self.engaged)")
+        if closed && causesSleep && !engaged && rootDomainBool("SleepDisabled") {
+            // 蓋を閉じて外部モニターもない＝手元で誰も画面を見ていない。開けたときにロックする
             engage()
-        } else if !closed && engaged {
+        } else if engaged && (!closed || !causesSleep) {
+            // 開けた、または閉じたままモニターがつながった（純正でスリープから起こしたのと同じくロック画面を出す）
             disengage()
         }
     }
 
-    // 暗くしたあとで外部モニターのクラムシェルに切り替わったら（内蔵画面が消えたら）、ロックせずに取りやめる。
-    // 内蔵画面が戻ってきたら明るさを戻す。
     private func displaysChanged() {
         let builtin = Brightness.builtin != nil
-        if engaged && !builtin {
-            log.notice("builtin gone while engaged: handing over to clamshell")
-            engaged = false
-            releaseDisplaySleep()
-            restorePending = true
-        } else if restorePending && builtin {
+        log.notice("displays builtin=\(builtin) causesSleep=\(rootDomainBool("AppleClamshellCausesSleep")) engaged=\(self.engaged)")
+        if restorePending && builtin {
             log.notice("builtin back: restoring brightness")
             restorePending = false
             Brightness.set(savedBrightness)
         }
+        // モニターをつないだときに蓋の通知が遅れることがあるので、ここでもカーネルの判断を見る
+        if engaged && !rootDomainBool("AppleClamshellCausesSleep") {
+            log.notice("external monitor while engaged")
+            disengage()
+        }
     }
 
     private func engage() {
-        log.notice("engage")
+        log.notice("engage builtin=\(Brightness.builtin != nil)")
         engaged = true
-        if let b = Brightness.get(), b > 0 { savedBrightness = b }
-        Brightness.set(0)
+        // ponytail: 閉じている間に自動調整で明るさが上がっても戻さない。上がるようなら engage 中だけ明るさを監視する。
+        if let b = Brightness.get() {
+            if b > 0 { savedBrightness = b }
+            Brightness.set(0)
+            dimmed = true
+        }
         // ディスプレイスリープ＝即ロックになる設定なので、閉じている間は画面を寝かせない（Sill からいつでも使える）
         IOPMAssertionCreateWithName(
             kIOPMAssertPreventUserIdleDisplaySleep as CFString,
@@ -148,16 +153,17 @@ final class Lid {
         log.notice("disengage: locking")
         engaged = false
         releaseDisplaySleep()
-        // ロック画面に切り替わってから明るさを戻し、中身を一瞬も映さない
-        let restore = savedBrightness
-        if Self.screenIsLocked {
-            Brightness.set(restore)
-            return
+        // ロック画面に切り替わってから明るさを戻し、中身を一瞬も映さない。内蔵画面がまだ戻っていなければ戻ったときに
+        let restored = { [weak self] in
+            guard let self, self.dimmed else { return }
+            self.dimmed = false
+            if Brightness.builtin != nil { Brightness.set(self.savedBrightness) } else { self.restorePending = true }
         }
+        if Self.screenIsLocked { restored(); return }
         lockObserver = DistributedNotificationCenter.default().addObserver(
             forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main
         ) { [weak self] _ in
-            Brightness.set(restore)
+            restored()
             if let self, let o = self.lockObserver {
                 DistributedNotificationCenter.default().removeObserver(o)
                 self.lockObserver = nil
