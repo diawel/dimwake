@@ -27,10 +27,10 @@ Moonveilとは同時に使わない（どちらも`disablesleep`と蓋を扱う�
 | 機能 | 実装 |
 |---|---|
 | スリープ禁止 | `sudo -n pmset disablesleep`（sudoersルールでパスワード不要） |
-| 蓋の検知 | `AppleClamshellState`を500msポーリング |
+| 蓋の検知 | `IOPMrootDomain`の蓋の通知（`kIOPMMessageClamshellStateChange`）。外部モニターでのクラムシェルでは、通知の時点で内蔵画面がもう一覧にない（実測） |
 | 内蔵画面を暗く | `DisplayServicesSetBrightness`（private API） |
 | ロックさせない | `kIOPMAssertPreventUserIdleDisplaySleep`のアサーション |
-| ロック | `SACLockScreenImmediate`（private API） |
+| ロック | `SACLockScreenImmediate`（private API）。`com.apple.screenIsLocked`を受けてから明るさを戻す |
 | CapsLock | `hidutil`でF18にリマップし、イベントタップで捕捉。LEDは`IOHIDDeviceSetValue` |
 
 アプリが落ちても、次の起動で`disablesleep`は保存した状態に戻る。アサーションはプロセスと一緒に消える。

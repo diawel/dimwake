@@ -61,22 +61,31 @@ final class Awake {
 
 final class Lid {
     private var engaged = false
-    private var litTicks = 0
     private var savedBrightness: Float = 0.5
     private var assertion: IOPMAssertionID = 0
-    private var timer: DispatchSourceTimer?
+    private var notifyPort: IONotificationPortRef?
+    private var notification: io_object_t = 0
+    private var lockObserver: NSObjectProtocol?
+
+    // kIOPMMessageClamshellStateChange = iokit_family_msg(sub_iokit_powermanagement, 0x100)
+    private static let clamshellMessage: UInt32 = 0xE003_4100
 
     func start() {
-        let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now(), repeating: .milliseconds(500))
-        t.setEventHandler { [weak self] in self?.poll() }
-        t.resume()
-        timer = t
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0, let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        defer { IOObjectRelease(root) }
+        notifyPort = port
+        CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(port).takeUnretainedValue(), .defaultMode)
+        IOServiceAddInterestNotification(port, root, kIOGeneralInterest, { refcon, _, type, _ in
+            guard type == Lid.clamshellMessage, let refcon else { return }
+            Unmanaged<Lid>.fromOpaque(refcon).takeUnretainedValue().lidChanged()
+        }, Unmanaged.passUnretained(self).toOpaque(), &notification)
     }
 
     func stop() {
-        timer?.cancel()
-        timer = nil
+        if notification != 0 { IOObjectRelease(notification); notification = 0 }
+        if let notifyPort { IONotificationPortDestroy(notifyPort) }
+        notifyPort = nil
         if engaged {
             releaseDisplaySleep()
             Brightness.set(savedBrightness)
@@ -84,19 +93,16 @@ final class Lid {
         }
     }
 
-    private func poll() {
+    private func lidChanged() {
         let closed = rootDomainBool("AppleClamshellState")
-        // 外部モニターでのクラムシェルなら macOS が内蔵画面を切る。蓋の下で内蔵画面が点いたままのときだけ手を出す。
-        // 内蔵画面が消えるまで少しかかるので、2秒続いたら engage する。
-        let litUnderLid = closed && Brightness.builtin != nil && rootDomainBool("SleepDisabled")
-        litTicks = litUnderLid ? litTicks + 1 : 0
-        if litTicks >= 4 && !engaged {
+        // 外部モニターでのクラムシェルでは、この通知が届く時点で macOS が内蔵画面を切り終えている（実測）。
+        // 蓋の下で内蔵画面が点いたままのときだけ手を出す。
+        // ponytail: 閉じている間に自動調整で明るさが上がっても戻さない。上がるようなら engage 中だけ明るさを監視する。
+        if closed && !engaged && Brightness.builtin != nil && rootDomainBool("SleepDisabled") {
             engage()
         } else if !closed && engaged {
             disengage()
         }
-        // 自動調整で明るさが戻されても、閉じている間は0に保つ
-        if engaged { Brightness.set(0) }
     }
 
     private func engage() {
@@ -115,10 +121,26 @@ final class Lid {
     private func disengage() {
         engaged = false
         releaseDisplaySleep()
-        lockScreen()
         // ロック画面に切り替わってから明るさを戻し、中身を一瞬も映さない
         let restore = savedBrightness
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { Brightness.set(restore) }
+        if Self.screenIsLocked {
+            Brightness.set(restore)
+            return
+        }
+        lockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Brightness.set(restore)
+            if let self, let o = self.lockObserver {
+                DistributedNotificationCenter.default().removeObserver(o)
+                self.lockObserver = nil
+            }
+        }
+        lockScreen()
+    }
+
+    private static var screenIsLocked: Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
     }
 
     private func releaseDisplaySleep() {
