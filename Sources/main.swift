@@ -1,6 +1,7 @@
 import AppKit
 import IOKit
 import IOKit.pwr_mgt
+import os
 import ServiceManagement
 
 // Dimwake は互いを参照しない2つの機能からなる。
@@ -61,6 +62,8 @@ final class Awake {
 
 final class Lid {
     private var engaged = false
+    private var restorePending = false
+    private let log = Logger(subsystem: "com.dimwake.app", category: "lid")
     private var savedBrightness: Float = 0.5
     private var assertion: IOPMAssertionID = 0
     private var notifyPort: IONotificationPortRef?
@@ -80,21 +83,27 @@ final class Lid {
             guard type == Lid.clamshellMessage, let refcon else { return }
             Unmanaged<Lid>.fromOpaque(refcon).takeUnretainedValue().lidChanged()
         }, Unmanaged.passUnretained(self).toOpaque(), &notification)
+        CGDisplayRegisterReconfigurationCallback({ _, flags, refcon in
+            guard !flags.contains(.beginConfigurationFlag), let refcon else { return }
+            Unmanaged<Lid>.fromOpaque(refcon).takeUnretainedValue().displaysChanged()
+        }, Unmanaged.passUnretained(self).toOpaque())
     }
 
     func stop() {
         if notification != 0 { IOObjectRelease(notification); notification = 0 }
         if let notifyPort { IONotificationPortDestroy(notifyPort) }
         notifyPort = nil
-        if engaged {
+        if engaged || restorePending {
             releaseDisplaySleep()
             Brightness.set(savedBrightness)
             engaged = false
+            restorePending = false
         }
     }
 
     private func lidChanged() {
         let closed = rootDomainBool("AppleClamshellState")
+        log.notice("lid closed=\(closed) builtin=\(Brightness.builtin != nil) sleepDisabled=\(rootDomainBool("SleepDisabled")) engaged=\(self.engaged)")
         // 外部モニターでのクラムシェルでは、この通知が届く時点で macOS が内蔵画面を切り終えている（実測）。
         // 蓋の下で内蔵画面が点いたままのときだけ手を出す。
         // ponytail: 閉じている間に自動調整で明るさが上がっても戻さない。上がるようなら engage 中だけ明るさを監視する。
@@ -105,7 +114,24 @@ final class Lid {
         }
     }
 
+    // 暗くしたあとで外部モニターのクラムシェルに切り替わったら（内蔵画面が消えたら）、ロックせずに取りやめる。
+    // 内蔵画面が戻ってきたら明るさを戻す。
+    private func displaysChanged() {
+        let builtin = Brightness.builtin != nil
+        if engaged && !builtin {
+            log.notice("builtin gone while engaged: handing over to clamshell")
+            engaged = false
+            releaseDisplaySleep()
+            restorePending = true
+        } else if restorePending && builtin {
+            log.notice("builtin back: restoring brightness")
+            restorePending = false
+            Brightness.set(savedBrightness)
+        }
+    }
+
     private func engage() {
+        log.notice("engage")
         engaged = true
         if let b = Brightness.get(), b > 0 { savedBrightness = b }
         Brightness.set(0)
@@ -119,6 +145,7 @@ final class Lid {
     }
 
     private func disengage() {
+        log.notice("disengage: locking")
         engaged = false
         releaseDisplaySleep()
         // ロック画面に切り替わってから明るさを戻し、中身を一瞬も映さない
