@@ -1,0 +1,383 @@
+import AppKit
+import IOKit
+import IOKit.pwr_mgt
+import ServiceManagement
+
+// Vigil は互いを参照しない2つの機能からなる。
+//   Awake: スリープ禁止（pmset disablesleep）。CapsLock かメニューで切り替える。
+//   Lid:   スリープ禁止中に蓋が閉じたら、内蔵画面を暗くしてロックさせない。開いたらロックしてから明るさを戻す。
+// Lid は Awake の状態を OS（IOPMrootDomain の SleepDisabled）から読むので、どちらも単独で成り立つ。
+
+// MARK: - IOPMrootDomain
+
+private func rootDomainBool(_ key: String) -> Bool {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    guard service != 0 else { return false }
+    defer { IOObjectRelease(service) }
+    guard let prop = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0) else { return false }
+    return (prop.takeRetainedValue() as? Bool) ?? false
+}
+
+private func run(_ path: String, _ args: [String]) -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return false }
+    p.waitUntilExit()
+    return p.terminationStatus == 0
+}
+
+// MARK: - Awake
+
+final class Awake {
+    private static let sudoersPath = "/etc/sudoers.d/vigil"
+    private static let sudoersRule = "%admin ALL=(root) NOPASSWD: /usr/bin/pmset disablesleep 0, /usr/bin/pmset disablesleep 1\n"
+
+    var isOn: Bool { rootDomainBool("SleepDisabled") }
+
+    @discardableResult
+    func set(_ on: Bool) -> Bool {
+        let args = ["-n", "/usr/bin/pmset", "disablesleep", on ? "1" : "0"]
+        if run("/usr/bin/sudo", args) { return true }
+        guard installSudoersRule() else { return false }
+        return run("/usr/bin/sudo", args)
+    }
+
+    private func installSudoersRule() -> Bool {
+        let tmp = NSTemporaryDirectory() + "vigil_sudoers"
+        guard FileManager.default.createFile(atPath: tmp, contents: Self.sudoersRule.data(using: .utf8)) else { return false }
+        let cmd = "/usr/sbin/visudo -c -f \(tmp) >/dev/null && " +
+            "cp \(tmp) \(Self.sudoersPath) && chown root:wheel \(Self.sudoersPath) && " +
+            "chmod 0440 \(Self.sudoersPath) && rm -f \(tmp)"
+        var error: NSDictionary?
+        NSAppleScript(source: "do shell script \"\(cmd)\" with administrator privileges")?.executeAndReturnError(&error)
+        return error == nil
+    }
+}
+
+// MARK: - Lid
+
+final class Lid {
+    private var engaged = false
+    private var savedBrightness: Float = 0.5
+    private var assertion: IOPMAssertionID = 0
+    private var timer: DispatchSourceTimer?
+
+    func start() {
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now(), repeating: .milliseconds(500))
+        t.setEventHandler { [weak self] in self?.poll() }
+        t.resume()
+        timer = t
+    }
+
+    func stop() {
+        timer?.cancel()
+        timer = nil
+        if engaged {
+            releaseDisplaySleep()
+            Brightness.set(savedBrightness)
+            engaged = false
+        }
+    }
+
+    private func poll() {
+        let closed = rootDomainBool("AppleClamshellState")
+        // ponytail: 外部モニターでクラムシェル運用中でもスリープ禁止なら engage し、外部モニターもスリープしなくなる。困ったら NSScreen で外部の有無を見る。
+        if closed && !engaged && rootDomainBool("SleepDisabled") {
+            engage()
+        } else if !closed && engaged {
+            disengage()
+        }
+        // 自動調整で明るさが戻されても、閉じている間は0に保つ
+        if engaged { Brightness.set(0) }
+    }
+
+    private func engage() {
+        engaged = true
+        if let b = Brightness.get(), b > 0 { savedBrightness = b }
+        Brightness.set(0)
+        // ディスプレイスリープ＝即ロックになる設定なので、閉じている間は画面を寝かせない（Sill からいつでも使える）
+        IOPMAssertionCreateWithName(
+            kIOPMAssertPreventUserIdleDisplaySleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "Vigil: lid closed, keeping the session unlocked for remote use" as CFString,
+            &assertion
+        )
+    }
+
+    private func disengage() {
+        engaged = false
+        releaseDisplaySleep()
+        lockScreen()
+        // ロック画面に切り替わってから明るさを戻し、中身を一瞬も映さない
+        let restore = savedBrightness
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { Brightness.set(restore) }
+    }
+
+    private func releaseDisplaySleep() {
+        if assertion != 0 {
+            IOPMAssertionRelease(assertion)
+            assertion = 0
+        }
+    }
+
+    private func lockScreen() {
+        for path in [
+            "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login",
+            "/System/Library/PrivateFrameworks/login.framework/login",
+        ] {
+            guard let h = dlopen(path, RTLD_LAZY), let sym = dlsym(h, "SACLockScreenImmediate") else { continue }
+            typealias Lock = @convention(c) () -> Void
+            unsafeBitCast(sym, to: Lock.self)()
+            return
+        }
+    }
+}
+
+// 内蔵画面の明るさ（DisplayServices private API）
+enum Brightness {
+    private typealias Get = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias Set = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    private static let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
+    private static let getFn = dlsym(handle, "DisplayServicesGetBrightness").map { unsafeBitCast($0, to: Get.self) }
+    private static let setFn = dlsym(handle, "DisplayServicesSetBrightness").map { unsafeBitCast($0, to: Set.self) }
+
+    private static var builtin: CGDirectDisplayID? {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var n: UInt32 = 0
+        CGGetOnlineDisplayList(16, &ids, &n)
+        return ids.prefix(Int(n)).first { CGDisplayIsBuiltin($0) != 0 }
+    }
+
+    static func get() -> Float? {
+        guard let id = builtin, let getFn else { return nil }
+        var b: Float = 0
+        return getFn(id, &b) == 0 ? b : nil
+    }
+
+    static func set(_ value: Float) {
+        guard let id = builtin, let setFn else { return }
+        _ = setFn(id, value)
+    }
+}
+
+// MARK: - CapsLock
+
+/// CapsLock を F18 にリマップして押下を拾い、LED を外から制御する。
+final class CapsLockKey {
+    var onPress: () -> Void = {}
+    var ledOn = false { didSet { applyLED() } }
+    private(set) var enabled = false
+    var needsPermission: Bool { enabled && eventTap == nil }
+
+    private let capsLockSrc = 0x700000039
+    private let f18Dst = 0x70000006D
+    private let kVK_F18: Int64 = 0x4F
+    private var eventTap: CFMachPort?
+    private var hid: IOHIDManager?
+    private var timer: DispatchSourceTimer?
+
+    func enable() {
+        guard !enabled else { return }
+        enabled = true
+        if !AXIsProcessTrusted() {
+            AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+        }
+        // 権限待ちと LED の維持を同じタイマーで回す（LED は OS に戻されることがある）
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now(), repeating: .milliseconds(500))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            if self.eventTap == nil && AXIsProcessTrusted() { self.startTap() }
+            if self.eventTap != nil { self.applyLED() }
+        }
+        t.resume()
+        timer = t
+    }
+
+    func disable() {
+        guard enabled else { return }
+        enabled = false
+        timer?.cancel()
+        timer = nil
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
+        setRemap(false)
+        // LED を OS の CapsLock 状態に戻す
+        setLED(CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift))
+        if let hid { IOHIDManagerClose(hid, IOOptionBits(kIOHIDOptionsTypeNone)) }
+        hid = nil
+    }
+
+    private func startTap() {
+        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, refcon in
+                Unmanaged<CapsLockKey>.fromOpaque(refcon!).takeUnretainedValue().handle(type, event)
+            },
+            userInfo: me
+        ) else { return }
+        eventTap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0), .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+
+        let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        IOHIDManagerSetDeviceMatching(m, [
+            kIOHIDDeviceUsagePageKey: kHIDPage_GenericDesktop,
+            kIOHIDDeviceUsageKey: kHIDUsage_GD_Keyboard,
+        ] as CFDictionary)
+        IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        IOHIDManagerOpen(m, IOOptionBits(kIOHIDOptionsTypeNone))
+        hid = m
+
+        setRemap(true)
+        applyLED()
+    }
+
+    private func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+        guard event.getIntegerValueField(.keyboardEventKeycode) == kVK_F18 else {
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .keyDown { DispatchQueue.main.async { self.onPress() } }
+        return nil
+    }
+
+    private func applyLED() {
+        if enabled && eventTap != nil { setLED(ledOn) }
+    }
+
+    private func setLED(_ on: Bool) {
+        guard let hid, let devices = IOHIDManagerCopyDevices(hid) as? Set<IOHIDDevice> else { return }
+        for device in devices {
+            guard let elements = IOHIDDeviceCopyMatchingElements(device, [
+                kIOHIDElementUsagePageKey: kHIDPage_LEDs,
+                kIOHIDElementUsageKey: kHIDUsage_LED_CapsLock,
+            ] as CFDictionary, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement],
+                  let element = elements.first else { continue }
+            IOHIDDeviceSetValue(device, element, IOHIDValueCreateWithIntegerValue(kCFAllocatorDefault, element, 0, on ? 1 : 0))
+        }
+    }
+
+    private func setRemap(_ on: Bool) {
+        var mappings = readMappings().filter { $0["HIDKeyboardModifierMappingSrc"] != capsLockSrc }
+        if on { mappings.append(["HIDKeyboardModifierMappingSrc": capsLockSrc, "HIDKeyboardModifierMappingDst": f18Dst]) }
+        guard let data = try? JSONSerialization.data(withJSONObject: ["UserKeyMapping": mappings]),
+              let json = String(data: data, encoding: .utf8) else { return }
+        _ = run("/usr/bin/hidutil", ["property", "--set", json])
+    }
+
+    private func readMappings() -> [[String: Int]] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/hidutil")
+        p.arguments = ["property", "--get", "UserKeyMapping"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let array = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [[String: Any]] else { return [] }
+        return array.compactMap {
+            guard let s = $0["HIDKeyboardModifierMappingSrc"] as? Int, let d = $0["HIDKeyboardModifierMappingDst"] as? Int else { return nil }
+            return ["HIDKeyboardModifierMappingSrc": s, "HIDKeyboardModifierMappingDst": d]
+        }
+    }
+}
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let awake = Awake()
+    private let lid = Lid()
+    private let capsLock = CapsLockKey()
+    private var statusItem: NSStatusItem!
+    private let toggleItem = NSMenuItem(title: "Enable", action: #selector(toggle), keyEquivalent: "")
+    private let capsLockItem = NSMenuItem(title: "Use CapsLock to Toggle", action: #selector(toggleCapsLock), keyEquivalent: "")
+    private let permissionItem = NSMenuItem(title: "⚠ Grant Accessibility Permission…", action: #selector(openAccessibility), keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        for item in [toggleItem, capsLockItem, permissionItem, loginItem] { item.target = self }
+        menu.addItem(toggleItem)
+        menu.addItem(.separator())
+        menu.addItem(capsLockItem)
+        menu.addItem(permissionItem)
+        menu.addItem(.separator())
+        menu.addItem(loginItem)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        statusItem.menu = menu
+
+        capsLock.onPress = { [weak self] in self?.toggle() }
+        if UserDefaults.standard.bool(forKey: "capsLockToggle") { capsLock.enable() }
+
+        // 前回落ちて disablesleep が残っていても、保存した状態に揃える
+        awake.set(UserDefaults.standard.bool(forKey: "enabled"))
+        lid.start()
+        refresh()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        lid.stop()
+        awake.set(false)
+        capsLock.disable()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) { refresh() }
+
+    @objc private func toggle() {
+        let on = !awake.isOn
+        if awake.set(on) { UserDefaults.standard.set(on, forKey: "enabled") }
+        refresh()
+    }
+
+    @objc private func toggleCapsLock() {
+        capsLock.enabled ? capsLock.disable() : capsLock.enable()
+        UserDefaults.standard.set(capsLock.enabled, forKey: "capsLockToggle")
+        refresh()
+    }
+
+    @objc private func openAccessibility() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
+
+    @objc private func toggleLogin() {
+        let s = SMAppService.mainApp
+        try? s.status == .enabled ? s.unregister() : s.register()
+        refresh()
+    }
+
+    private func refresh() {
+        let on = awake.isOn
+        toggleItem.title = on ? "Disable" : "Enable"
+        let image = NSImage(systemSymbolName: on ? "eye.fill" : "eye", accessibilityDescription: "Vigil")
+        image?.isTemplate = true
+        statusItem.button?.image = image
+        capsLock.ledOn = on
+        capsLockItem.state = capsLock.enabled ? .on : .off
+        permissionItem.isHidden = !capsLock.needsPermission
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
